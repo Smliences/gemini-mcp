@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import {
   auditLogPath,
   ensureStateDir,
@@ -17,14 +18,48 @@ import { UndoStore } from './security/undoStore.js';
 function printUsage(): void {
   console.log(`Usage:
   gemini-mcp init [workspace-dir...]   Create ~/.gemini-mcp/config.json
-  gemini-mcp start                     Start Streamable HTTP MCP server
+  gemini-mcp start                     Start Streamable HTTP MCP server (local only)
+  gemini-mcp session                   Start Tailscale Funnel + MCP server (auto-closes Funnel on exit)
   gemini-mcp revoke                    Revoke all issued OAuth tokens
 `);
 }
 
-async function cmdStart(): Promise<void> {
+function resolveTailscaleDns(): string | undefined {
+  const res = spawnSync('tailscale', ['status', '--json'], { encoding: 'utf8' });
+  if (res.status !== 0 || !res.stdout) return undefined;
+  try {
+    const data = JSON.parse(res.stdout) as { Self?: { DNSName?: string } };
+    const name = data.Self?.DNSName?.replace(/\.$/, '');
+    return name || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function cmdStart(options: { funnel?: boolean } = {}): Promise<void> {
   const config = loadConfig();
   ensureStateDir(config.stateDir);
+
+  const funnelPort = process.env.GEMINI_MCP_FUNNEL_PORT || '8443';
+  let funnelEnabled = false;
+  if (options.funnel) {
+    if (!config.publicBaseUrl) {
+      const dns = resolveTailscaleDns();
+      if (dns) {
+        config.publicBaseUrl = funnelPort === '443' ? `https://${dns}` : `https://${dns}:${funnelPort}`;
+      }
+    }
+    console.log(`Starting Tailscale Funnel (https:${funnelPort}) -> http://127.0.0.1:${config.port} ...`);
+    const up = spawnSync(
+      'tailscale',
+      ['funnel', '--bg', `--https=${funnelPort}`, `http://127.0.0.1:${config.port}`],
+      { stdio: 'inherit' }
+    );
+    if (up.status !== 0) {
+      throw new Error(`Failed to start Tailscale Funnel on port ${funnelPort}.`);
+    }
+    funnelEnabled = true;
+  }
 
   const pathGuard = new PathGuard({
     workspaceRoots: config.workspaceRoots,
@@ -73,13 +108,23 @@ async function cmdStart(): Promise<void> {
   console.log(`  Audit log    : ${auditLogPath(config.stateDir)}`);
   console.log('────────────────────────────────────────────────────────');
 
+  const closeFunnel = () => {
+    if (!funnelEnabled) return;
+    funnelEnabled = false;
+    console.log(`Closing Tailscale Funnel on HTTPS port ${funnelPort}...`);
+    spawnSync('tailscale', ['funnel', `--https=${funnelPort}`, 'off'], { stdio: 'ignore' });
+    console.log('Funnel stopped.');
+  };
+
   const shutdown = async (signal: string) => {
     console.log(`\nReceived ${signal}, shutting down...`);
     auditLog.record({ event: 'server', name: 'stop', ok: true, detail: { signal } });
+    closeFunnel();
     await handle.close();
     process.exit(0);
   };
 
+  process.on('exit', closeFunnel);
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
@@ -112,7 +157,12 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'start') {
-    await cmdStart();
+    await cmdStart({ funnel: false });
+    return;
+  }
+
+  if (cmd === 'session') {
+    await cmdStart({ funnel: true });
     return;
   }
 
