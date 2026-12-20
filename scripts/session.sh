@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PORT="${GEMINI_MCP_PORT:-3847}"
+FUNNEL_PORT="${GEMINI_MCP_FUNNEL_PORT:-8443}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAILSCALE_BIN="${TAILSCALE_BIN:-$(command -v tailscale || true)}"
 
@@ -17,8 +18,8 @@ fi
 
 cleanup() {
   echo ""
-  echo "Closing Tailscale Funnel on port ${PORT}..."
-  "$TAILSCALE_BIN" funnel --https=443 off >/dev/null 2>&1 || "$TAILSCALE_BIN" funnel reset >/dev/null 2>&1 || true
+  echo "Closing Tailscale Funnel on HTTPS port ${FUNNEL_PORT}..."
+  "$TAILSCALE_BIN" funnel --https="${FUNNEL_PORT}" off >/dev/null 2>&1 || true
   echo "Funnel stopped."
 }
 trap cleanup EXIT INT TERM
@@ -34,12 +35,16 @@ if [[ -z "${GEMINI_MCP_PUBLIC_URL:-}" ]]; then
     } catch {}
   ')"
   if [[ -n "$TS_DNS" ]]; then
-    export GEMINI_MCP_PUBLIC_URL="https://${TS_DNS}"
+    if [[ "$FUNNEL_PORT" == "443" ]]; then
+      export GEMINI_MCP_PUBLIC_URL="https://${TS_DNS}"
+    else
+      export GEMINI_MCP_PUBLIC_URL="https://${TS_DNS}:${FUNNEL_PORT}"
+    fi
   fi
 fi
 
-echo "Starting Tailscale Funnel -> http://127.0.0.1:${PORT} ..."
-"$TAILSCALE_BIN" funnel --bg "http://127.0.0.1:${PORT}"
+echo "Starting Tailscale Funnel (https:${FUNNEL_PORT}) -> http://127.0.0.1:${PORT} ..."
+"$TAILSCALE_BIN" funnel --bg --https="${FUNNEL_PORT}" "http://127.0.0.1:${PORT}"
 
 echo "Funnel active! Press Ctrl+C when finished to stop both server and Funnel."
 exec node "$ROOT_DIR/dist/src/cli.js" start

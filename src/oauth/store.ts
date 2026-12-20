@@ -5,6 +5,7 @@ import path from 'node:path';
 export interface OAuthClient {
   client_id: string;
   client_name?: string;
+  client_secret_hash?: string;
   redirect_uris: string[];
   token_endpoint_auth_method: string;
   grant_types: string[];
@@ -25,14 +26,18 @@ export interface TokenRecord {
 interface PersistedSecrets {
   clients: Record<string, OAuthClient>;
   tokens: TokenRecord[];
+  staticClient?: {
+    client_id: string;
+    client_secret: string;
+  };
 }
 
 export interface AuthCodeRecord {
   code: string;
   clientId: string;
   redirectUri: string;
-  codeChallenge: string;
-  codeChallengeMethod: 'S256';
+  codeChallenge?: string;
+  codeChallengeMethod?: 'S256';
   scope: string;
   resource?: string;
   expiresAt: number;
@@ -83,6 +88,8 @@ export class OAuthStore {
   private ownerSalt: Buffer;
   private ownerHash: Buffer;
   public readonly ownerCodeDisplay: string;
+  public staticClientId = '';
+  public staticClientSecret = '';
 
   constructor(options: {
     secretsPath: string;
@@ -99,6 +106,63 @@ export class OAuthStore {
     this.ownerHash = crypto.scryptSync(normalizeOwnerCode(this.ownerCodeDisplay), this.ownerSalt, 32);
 
     this.load();
+    this.ensureStaticClient();
+  }
+
+  private ensureStaticClient(): void {
+    const envId = process.env.GEMINI_MCP_CLIENT_ID;
+    const envSecret = process.env.GEMINI_MCP_CLIENT_SECRET;
+    if (envId && envSecret) {
+      this.staticClientId = envId;
+      this.staticClientSecret = envSecret;
+    } else if (!this.staticClientId || !this.staticClientSecret) {
+      this.staticClientId = `gmc_static_${crypto.randomBytes(12).toString('base64url')}`;
+      this.staticClientSecret = `gms_${crypto.randomBytes(24).toString('base64url')}`;
+    }
+
+    const existing = this.clients.get(this.staticClientId);
+    const expectedHash = sha256Hex(this.staticClientSecret);
+    if (!existing || existing.client_secret_hash !== expectedHash) {
+      this.clients.set(this.staticClientId, {
+        client_id: this.staticClientId,
+        client_name: 'gemini-mcp static client',
+        client_secret_hash: expectedHash,
+        redirect_uris: ['*'],
+        token_endpoint_auth_method: 'client_secret_post',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        created_at: Math.floor(Date.now() / 1000),
+      });
+      this.save();
+    }
+  }
+
+  public verifyClientSecret(client: OAuthClient, candidate?: string): boolean {
+    if (!client.client_secret_hash) return true;
+    if (!candidate) return false;
+    const a = Buffer.from(sha256Hex(candidate));
+    const b = Buffer.from(client.client_secret_hash);
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  public isRedirectAllowed(client: OAuthClient, redirectUri: string): boolean {
+    if (client.redirect_uris.includes(redirectUri)) return true;
+    if (client.redirect_uris.includes('*')) {
+      try {
+        const parsed = new URL(redirectUri);
+        if (parsed.protocol === 'https:') return true;
+        if (
+          parsed.protocol === 'http:' &&
+          (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   public verifyOwnerCode(candidate: string): boolean {
@@ -271,6 +335,10 @@ export class OAuthStore {
       if (Array.isArray(raw.tokens)) {
         this.tokens = raw.tokens;
       }
+      if (raw.staticClient?.client_id && raw.staticClient?.client_secret) {
+        this.staticClientId = raw.staticClient.client_id;
+        this.staticClientSecret = raw.staticClient.client_secret;
+      }
       this.pruneExpired();
     } catch {
       // Corrupt secrets file starts fresh.
@@ -282,6 +350,13 @@ export class OAuthStore {
     const data: PersistedSecrets = {
       clients: Object.fromEntries(this.clients.entries()),
       tokens: this.tokens,
+      staticClient:
+        this.staticClientId && this.staticClientSecret
+          ? {
+              client_id: this.staticClientId,
+              client_secret: this.staticClientSecret,
+            }
+          : undefined,
     };
     const tmp = `${this.secretsPath}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });

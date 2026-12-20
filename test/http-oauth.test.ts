@@ -239,4 +239,90 @@ describe('HTTP + OAuth 2.1 + MCP integration', () => {
     assert.match(readBody, /1: line1/);
     assert.match(readBody, /2: line2/);
   });
+
+  it('supports pre-configured static confidential client with Basic auth', async () => {
+    const authUrl = new URL(`${baseUrl}/oauth/authorize`);
+    authUrl.searchParams.set('client_id', oauthStore.staticClientId);
+    authUrl.searchParams.set('redirect_uri', 'https://oauth.example.com/cb');
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('state', 'st1');
+
+    const formPage = await fetch(authUrl);
+    assert.equal(formPage.status, 200);
+    const html = await formPage.text();
+    const csrfMatch = /name="csrf" value="([^"]+)"/.exec(html);
+    assert.ok(csrfMatch?.[1]);
+
+    const okRes = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf: csrfMatch[1],
+        client_id: oauthStore.staticClientId,
+        redirect_uri: 'https://oauth.example.com/cb',
+        state: 'st1',
+        scope: 'mcp:tools',
+        resource: `${baseUrl}/mcp`,
+        owner_code: ownerCode,
+      }),
+    });
+    assert.equal(okRes.status, 302);
+    const code = new URL(okRes.headers.get('location') ?? '').searchParams.get('code') ?? '';
+    assert.ok(code);
+
+    const basic = Buffer.from(
+      `${oauthStore.staticClientId}:${oauthStore.staticClientSecret}`
+    ).toString('base64');
+
+    // Wrong secret fails with 401
+    const badToken = await fetch(`${baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${oauthStore.staticClientId}:wrong`).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: 'https://oauth.example.com/cb',
+      }),
+    });
+    assert.equal(badToken.status, 401);
+
+    // Re-authorize because consumed code is single-use
+    const formPage2 = await fetch(authUrl);
+    const csrf2 = /name="csrf" value="([^"]+)"/.exec(await formPage2.text())?.[1] ?? '';
+    const okRes2 = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf: csrf2,
+        client_id: oauthStore.staticClientId,
+        redirect_uri: 'https://oauth.example.com/cb',
+        state: 'st2',
+        scope: 'mcp:tools',
+        resource: `${baseUrl}/mcp`,
+        owner_code: ownerCode,
+      }),
+    });
+    const code2 = new URL(okRes2.headers.get('location') ?? '').searchParams.get('code') ?? '';
+
+    const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basic}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: code2,
+        redirect_uri: 'https://oauth.example.com/cb',
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const tokens = (await tokenRes.json()) as { access_token: string };
+    assert.ok(tokens.access_token);
+  });
 });
