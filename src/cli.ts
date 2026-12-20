@@ -91,7 +91,8 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'init') {
-    const cfgPath = writeDefaultConfigFile(rest.length > 0 ? rest : undefined);
+    const dirs = rest.filter((arg) => arg !== '--');
+    const cfgPath = writeDefaultConfigFile(dirs.length > 0 ? dirs : undefined);
     console.log(`Initialized config at: ${cfgPath}`);
     return;
   }
