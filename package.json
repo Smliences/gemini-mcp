@@ -1,0 +1,30 @@
+{
+  "name": "gemini-mcp",
+  "version": "0.1.0",
+  "description": "Local Streamable HTTP MCP server for Gemini Web with OAuth 2.1, Tailscale Funnel, file access, git, and guarded shell execution.",
+  "type": "module",
+  "bin": {
+    "gemini-mcp": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test dist/test/*.test.js",
+    "check": "pnpm run typecheck && pnpm run build && pnpm run test",
+    "start": "node dist/src/cli.js start",
+    "init": "node dist/src/cli.js init",
+    "revoke": "node dist/src/cli.js revoke",
+    "session": "bash scripts/session.sh"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.24.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  }
+}
