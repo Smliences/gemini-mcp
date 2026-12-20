@@ -66,6 +66,8 @@ async function cmdStart(): Promise<void> {
   console.log(`  Local listen : http://${config.host}:${config.port}/mcp`);
   console.log(`  Public MCP   : ${publicUrl}/mcp`);
   console.log(`  Owner Code   : ${oauthStore.ownerCodeDisplay}   (输入到 OAuth 授权页)`);
+  console.log(`  Client ID    : ${oauthStore.staticClientId}   (若界面必填则填写)`);
+  console.log(`  Client Secret: ${oauthStore.staticClientSecret}`);
   console.log(`  Workspaces   : ${pathGuard.workspaceRoots.join(', ')}`);
   console.log(`  Mode         : relaxed (sensitive paths & high-risk cmds blocked)`);
   console.log(`  Audit log    : ${auditLogPath(config.stateDir)}`);

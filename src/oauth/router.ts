@@ -176,7 +176,7 @@ export async function handleOAuthRequest(
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
-      token_endpoint_auth_methods_supported: ['none'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'],
       scopes_supported: ['mcp:tools'],
     });
     return true;
@@ -260,7 +260,7 @@ export async function handleOAuthRequest(
       sendHtml(res, 400, '<p>Invalid or unknown client_id.</p>');
       return true;
     }
-    if (!client.redirect_uris.includes(redirectUri)) {
+    if (!deps.store.isRedirectAllowed(client, redirectUri)) {
       sendHtml(res, 400, '<p>redirect_uri does not match registered client.</p>');
       return true;
     }
@@ -268,8 +268,13 @@ export async function handleOAuthRequest(
       sendHtml(res, 400, '<p>Unsupported response_type; expected code.</p>');
       return true;
     }
-    if (!codeChallenge || codeChallengeMethod !== 'S256') {
+    const isConfidential = Boolean(client.client_secret_hash);
+    if (!isConfidential && (!codeChallenge || codeChallengeMethod !== 'S256')) {
       sendHtml(res, 400, '<p>PKCE with code_challenge_method=S256 is required.</p>');
+      return true;
+    }
+    if (codeChallenge && codeChallengeMethod !== 'S256') {
+      sendHtml(res, 400, '<p>Unsupported code_challenge_method; expected S256.</p>');
       return true;
     }
 
@@ -307,7 +312,13 @@ export async function handleOAuthRequest(
     const ownerCode = form.get('owner_code') ?? '';
 
     const client = deps.store.getClient(clientId);
-    if (!client || !client.redirect_uris.includes(redirectUri) || codeChallengeMethod !== 'S256' || !codeChallenge) {
+    const isConfidential = Boolean(client?.client_secret_hash);
+    if (
+      !client ||
+      !deps.store.isRedirectAllowed(client, redirectUri) ||
+      (!isConfidential && (!codeChallenge || codeChallengeMethod !== 'S256')) ||
+      (codeChallenge && codeChallengeMethod !== 'S256')
+    ) {
       sendHtml(res, 400, '<p>Invalid authorization request.</p>');
       return true;
     }
@@ -363,8 +374,8 @@ export async function handleOAuthRequest(
     const authCode = deps.store.createAuthCode({
       clientId,
       redirectUri,
-      codeChallenge,
-      codeChallengeMethod: 'S256',
+      codeChallenge: codeChallenge || undefined,
+      codeChallengeMethod: codeChallenge ? 'S256' : undefined,
       scope,
       resource,
     });
@@ -393,10 +404,29 @@ export async function handleOAuthRequest(
       ? new URLSearchParams(JSON.parse(raw) as Record<string, string>)
       : new URLSearchParams(raw);
 
+    // Support both client_secret_basic (Authorization header) and client_secret_post (body).
+    let basicClientId = '';
+    let basicClientSecret = '';
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && /^Basic\s+/i.test(authHeader)) {
+      try {
+        const decoded = Buffer.from(authHeader.replace(/^Basic\s+/i, '').trim(), 'base64').toString('utf8');
+        const sep = decoded.indexOf(':');
+        if (sep >= 0) {
+          basicClientId = decodeURIComponent(decoded.slice(0, sep));
+          basicClientSecret = decodeURIComponent(decoded.slice(sep + 1));
+        }
+      } catch {
+        sendJson(res, 401, { error: 'invalid_client', error_description: 'Malformed Basic auth header' });
+        return true;
+      }
+    }
+
     const grantType = params.get('grant_type') ?? '';
     if (grantType === 'authorization_code') {
       const code = params.get('code') ?? '';
-      const clientId = params.get('client_id') ?? '';
+      const clientId = params.get('client_id') || basicClientId;
+      const clientSecret = params.get('client_secret') || basicClientSecret;
       const redirectUri = params.get('redirect_uri') ?? '';
       const codeVerifier = params.get('code_verifier') ?? '';
       const resource = params.get('resource') ?? undefined;
@@ -406,12 +436,22 @@ export async function handleOAuthRequest(
         sendJson(res, 400, { error: 'invalid_grant', error_description: 'Invalid or expired authorization code' });
         return true;
       }
-      if (record.clientId !== clientId || record.redirectUri !== redirectUri) {
+      if (record.clientId !== clientId || (redirectUri && record.redirectUri !== redirectUri)) {
         sendJson(res, 400, { error: 'invalid_grant', error_description: 'client_id or redirect_uri mismatch' });
         return true;
       }
-      if (!codeVerifier || !verifyPkceS256(codeVerifier, record.codeChallenge)) {
-        sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE verification failed' });
+      const client = deps.store.getClient(record.clientId);
+      if (!client || !deps.store.verifyClientSecret(client, clientSecret)) {
+        sendJson(res, 401, { error: 'invalid_client', error_description: 'Invalid client_secret' });
+        return true;
+      }
+      if (record.codeChallenge) {
+        if (!codeVerifier || !verifyPkceS256(codeVerifier, record.codeChallenge)) {
+          sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE verification failed' });
+          return true;
+        }
+      } else if (!client.client_secret_hash) {
+        sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE required for public clients' });
         return true;
       }
       if (resource && record.resource && resource !== record.resource) {
@@ -436,10 +476,16 @@ export async function handleOAuthRequest(
 
     if (grantType === 'refresh_token') {
       const refreshToken = params.get('refresh_token') ?? '';
-      const clientId = params.get('client_id') ?? '';
+      const clientId = params.get('client_id') || basicClientId;
+      const clientSecret = params.get('client_secret') || basicClientSecret;
       const record = deps.store.consumeRefreshToken(refreshToken);
       if (!record || (clientId && record.clientId !== clientId)) {
         sendJson(res, 400, { error: 'invalid_grant', error_description: 'Invalid or expired refresh token' });
+        return true;
+      }
+      const client = deps.store.getClient(record.clientId);
+      if (client?.client_secret_hash && !deps.store.verifyClientSecret(client, clientSecret)) {
+        sendJson(res, 401, { error: 'invalid_client', error_description: 'Invalid client_secret' });
         return true;
       }
       const pair = deps.store.issueTokenPair({
